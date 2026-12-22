@@ -26,3 +26,6 @@ In `tools/gen.py`: `prof` (funnel shape), `A1`/`A2` (sway), `slice_px` (shading)
 ## Checks
 `tools/shots.py 12 20 60` (screenshots at millions of cycles), `tools/profile.py` (speed), `tools/audio.py` (SID levels),
 `tools/cloudcheck.py tornado.prg` (cloud steps per frame), `tools/cloudverify.py` (blended clouds against a model), `tools/splitcheck.py` (screen splits), `tools/borderscan.py` (border logo).
+
+## Licence
+MIT, see [LICENSE](LICENSE).
