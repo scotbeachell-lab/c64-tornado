@@ -1,0 +1,1357 @@
+; TORNADO - a Commodore 64 demo (PAL).  ACME syntax.
+;
+; memory  $0801 code+tables   $2000 slices   $4000 screen A, $4400 sprites
+;         $5000 charset       $5800 slices   $6000 bitmap A  $8000 slices
+;         $c000 screen B, $c400 far clouds   $d000 sprites (under I/O)
+;         $e000 bitmap B    $0200 mask table, $0400 near clouds
+!cpu 6510
+LINES = 72
+SPLIT = 23                      ; timer value where the right border starts
+FIRST = 75                      ; raster line of the first funnel line
+
+src = $02
+d0  = $04
+d1  = $06
+jv  = $08
+frac = $0a
+xi  = $0b                       ; funnel centre, integer part, plus line number
+p1  = $0c
+p2  = $0d
+left = $0e
+sh  = $0f
+cl  = $10
+cr  = $11
+line = $12
+rot = $13
+buf = $14                       ; buffer being drawn: 0 = $6000, $80 = $e000
+bofs = $15
+ph1 = $16
+ph2 = $17
+ready = $18
+shown = $19                     ; dd00 value of the visible buffer
+skyi = $1a
+t   = $1b
+wt  = $1c
+tmp = $1d
+ol  = $1e
+orr = $1f
+flash = $20
+nextfl = $21
+boltsel = $22
+bolton = $23                    ; what the main loop has drawn
+cfine = $24
+sfine = $25
+sptr = $26                      ; +1
+msb = $28
+pri = $29
+mstep = $2b
+mfr = $2c
+mdr = $2d
+mnote = $2e
+vibt = $2f
+pw  = $30
+thun = $31
+frames = $32                    ; +1, rendered frames (for profiling)
+lfsr = $34
+wt2 = $35
+cptr = $36                      ; +1
+note1 = $38
+clearing = $39
+xsave = $3a
+itmp = $3b                      ; interrupt side only
+ia  = $3c
+ix  = $3d
+pic = $3e
+half = $3f
+hidx = $40                      ; next see-through cloud character
+foff = $41                      ; far layer position, 0-159
+fcol = $42
+ptime = $43                     ; frame at which this pass was due
+NEAR = $0400                    ; clean copy of the near cloud characters
+MASK = $0200                    ; byte -> mask of its empty pixels
+FAR  = $c400                    ; far clouds, 4 pixel shifts of 2 x 40 characters
+HOLES = $ce00                   ; count, then the characters with gaps
+
+* = $0801
+  !byte $0b,$08,$ea,$07,$9e,$32,$30,$36,$31,0,0,0
+* = $080d
+start:
+  sei
+  cld
+  ldx #$ff
+  txs
+  lda #$7f
+  sta $dc0d
+  sta $dd0d
+  lda $dc0d
+  lda $dd0d
+  lda #0
+  sta $d011
+  sta $d020
+  sta $d015
+  ldx #2
+- sta $00,x
+  inx
+  bne -
+  ; font: copy the ROM characters at double height to chars 128-255
+  lda #$33
+  sta $01
+  ldx #0
+fontlp:
+  stx tmp
+  txa
+  asl
+  asl
+  asl
+  sta src
+  lda #0
+  rol                           ; bit 5 of the char number
+  asl tmp
+  asl tmp
+  asl tmp
+  ; hi = $d0 + char>>5
+  txa
+  lsr
+  lsr
+  lsr
+  lsr
+  lsr
+  ora #$d0
+  sta src+1
+  txa
+  lsr
+  lsr
+  lsr
+  lsr
+  lsr
+  ora #$54
+  sta d0+1                      ; top halves    $5400
+  clc
+  adc #2
+  sta d1+1                      ; bottom halves $5600
+  lda src
+  sta d0
+  sta d1
+  stx xsave
+  ldy #0
+- tya
+  pha
+  lsr
+  tay
+  lda (src),y
+  sta tmp
+  tya
+  ora #4
+  tay
+  lda (src),y
+  tax
+  pla
+  tay
+  lda tmp
+  sta (d0),y
+  txa
+  sta (d1),y
+  iny
+  cpy #8
+  bne -
+  ldx xsave
+  inx
+  cpx #64
+  bne fontlp
+  lda #$35
+  sta $01
+  ; colour RAM, then the second buffer
+  ldx #0
+- lda colsrc,x
+  sta $d800,x
+  lda colsrc+$100,x
+  sta $d900,x
+  lda colsrc+$200,x
+  sta $da00,x
+  lda colsrc+$2e8,x
+  sta $dae8,x
+  inx
+  bne -
+  ldx #0
+  ldy #4                        ; $4000-$43ff -> $c000 (screen)
+  lda #$40
+  jsr copy
+  lda #$34                      ; sprites to the RAM under the I/O chips
+  sta $01
+  ldx #0
+sprcopy:
+!for .p, 0, 11 {
+  lda $4400+.p*$100,x
+  sta $d000+.p*$100,x
+}
+  inx
+  bne sprcopy
+  lda #$35
+  sta $01
+- lda $5000,x                   ; keep the near clouds
+  sta NEAR,x
+  lda $5100,x
+  sta NEAR+$100,x
+  lda $5200,x
+  sta NEAR+$200,x
+  lda $52c0,x
+  sta NEAR+$2c0,x
+  txa                           ; mask table
+  lsr
+  and #$55
+  sta tmp
+  txa
+  and #$55
+  ora tmp
+  sta tmp
+  asl
+  ora tmp
+  eor #$ff
+  sta MASK,x
+  inx
+  bne -
+  ldx #0
+  ldx #0
+  ldy #$1f
+  lda #$60
+  jsr copy
+  ldx #$3f                      ; last bytes, short of the vectors
+- lda $7f00,x
+  sta $ff00,x
+  dex
+  bpl -
+  lda #<nmi
+  sta $fffa
+  lda #>nmi
+  sta $fffb
+  ; nothing drawn yet: old extents empty (left 255, right 0 are never cleared)
+  ldx #LINES*2-1
+- lda #40
+  sta oldl,x
+  lda #0
+  sta oldr,x
+  dex
+  bne -
+  sta oldr
+  lda #40
+  sta oldl
+  ldx #LINES-1
+  lda #80
+- sta cxtab,x
+  dex
+  bpl -
+  ; variables
+  lda #<text
+  sta sptr
+  lda #>text
+  sta sptr+1
+  lda #2
+  sta shown
+  lda #$80
+  sta buf
+  lda #LINES
+  sta bofs
+  lda #150
+  sta nextfl
+  lda #$5a
+  sta lfsr
+  lda #7
+  sta sfine
+  sta cfine
+  ; sprites
+  ldx #7
+- lda spcol,x
+  sta $d027,x
+  dex
+  bpl -
+  lda #0
+  sta $d01c
+  sta $d017
+  sta $d01d
+  jsr minit
+  lda #0
+  jsr setsky
+  ; lock CIA1 timer A to the raster: this loop takes 62 cycles, so its read
+  ; slides back one cycle per line until it sees the line before
+  sta $dc0e
+  lda #62
+  sta $dc04
+  lda #0
+  sta $dc05
+  lda #$40
+- cmp $d012
+  beq -
+- cmp $d012
+  bne -
+  tax
+sync:
+  ldy #10                       ; 2+10*5-1 = 51
+- dey
+  bne -
+  nop                           ; 53
+  inx
+  cpx $d012
+  beq sync
+  lda #$11
+  sta $dc0e
+  lda #<irq_vbl
+  sta $fffe
+  lda #>irq_vbl
+  sta $ffff
+  jsr render                    ; fill both buffers, odd and even lines
+  jsr render
+  jsr render
+  jsr render
+  lda #<-12                     ; draw the far clouds once before the show
+  sta ptime
+- jsr farcloud
+  lda hidx
+  bne -
+  ldx #7                        ; logo pointers of the border screen
+- txa
+  ora #$38
+  sta $57f8,x
+  dex
+  bpl -
+  lda #249
+  sta $d012
+  lda #$1b
+  sta $d011
+  lda #1
+  sta $d01a
+  sta $d019
+  cli
+
+; =============================================================== main loop
+main:
+  lda ready                     ; until the flip, blend clouds
+  beq +
+  jsr farcloud
+  jmp main
++
+  jsr dobolt
+  jsr render
+rendered:
+  inc frames
+  bne +
+  inc frames+1
++ lda #1
+  sta ready
+  jmp main
+
+copy:                           ; A = source page, Y pages, to source+$80
+  sta cpa+2
+  ora #$80
+  sta cpb+2
+cpa: lda $4000,x
+cpb: sta $c000,x
+  inx
+  bne cpa
+  inc cpa+2
+  inc cpb+2
+  dey
+  bne cpa
+  rts
+
+; --------------------------------------------------------------- the funnel
+render:
+  inc pic
+  inc wt                        ; bulges travel upward
+  lda wt
+  sta wobm+1
+  lda rot                       ; spin
+  clc
+  adc #2
+  and #15
+  sta rot
+  clc
+  adc #15                       ; rot-1, modulo 16
+  sta rotm+1
+  ; sway: two waves run along the rope. sway1/sway2 hold the summed slopes,
+  ; so the anchor term keeps the top of the funnel hanging at x = 80
+  lda ph1
+  clc
+  adc #1
+  and #127
+  sta ph1
+  sta sw1m+1
+  tax
+  dec ph2
+  ldy ph2
+  sty sw2m+1
+  lda #80
+  sec
+  sbc sway1,x
+  sec
+  sbc sway2,y
+  sta anchor+1
+  ; point the self-modified operands at this buffer's tables
+  ldx #<rowhi
+  ldy #>rowhi
+  lda buf
+  beq +
+  ldx #<rowhib
+  ldy #>rowhib
++ stx rhm+1
+  sty rhm+2
+  lda bofs
+  clc
+  adc #<oldl
+  sta olda+1
+  sta oldb+1
+  lda #0
+  adc #>oldl
+  sta olda+2
+  sta oldb+2
+  lda bofs
+  clc
+  adc #<oldr
+  sta oldc+1
+  sta oldd+1
+  lda #0
+  adc #>oldr
+  sta oldc+2
+  sta oldd+2
+  ; the wide lines near the cloud hardly move: draw every other one
+  lda pic
+  lsr
+  and #1
+  tax
+  clc
+rline:                          ; carry is clear here and stays clear through
+  stx line                      ; the small additions below
+wobm: lda wob,x                 ; width class (no carry out of any of these)
+  adc wbase,x
+  tay
+sw1m: lda sway1,x
+sw2m: adc sway2,x
+anchor: adc #0
+  sta cxtab,x
+  sbc hwm1,y
+  sta left
+  lda entry,y
+  sta bjmp+1
+  ; slice address
+  lda twist,x                   ; carry set by the subtraction: rot-1 patched in
+rotm: adc #0
+  and #15
+  lsr
+  ora cls8,y
+  tax
+  lda left
+  and #3
+  bcc +
+  ora #4
++ ora blklo,x
+  sta src
+  lda blkhi,x
+  sta src+1
+  ; destination
+  ldx left
+  lda lcol,x
+  sta cl
+  clc
+  adc wid,y
+  sta cr
+  ldy line
+  lda llo,x
+  adc rowlo,y                   ; carry is clear
+  sta d0
+  ora #1
+  sta d1
+  lda lhi,x
+rhm: adc rowhi,y
+  sta d0+1
+  sta d1+1
+bjmp: jmp blit
+!align 255,0
+blit:
+!for .c, 31, 0 {
+  ldy #.c*8
+  lda (src),y
+  sta (d0),y
+  sta (d1),y
+}
+  ; wipe whatever stuck out the last time this buffer was drawn
+  ldy line
+  lda cl
+olda: cmp oldl,y
+  beq rightside
+  bcs wipel
+oldb: sta oldl,y
+rightside:
+  lda cr
+oldc: cmp oldr,y
+  bcc wiper
+oldd: sta oldr,y
+nextline:
+  ldx nextl,y
+  cpx #LINES
+  bcs +
+  jmp rline
++ lda buf
+  eor #$80
+  sta buf
+  beq +
+  lda #LINES
++ sta bofs
+  rts
+wipel:
+  lda olda+1
+  sta wl+1
+  lda olda+2
+  sta wl+2
+wl: ldx oldl,y                  ; first stale column
+  lda cl
+  sta orr
+  jsr wipe
+  ldy line
+  lda cl
+  jmp oldb
+wiper:
+  lda oldc+1
+  sta wr+1
+  lda oldc+2
+  sta wr+2
+wr: ldx oldr,y
+  inx
+  stx orr
+  ldx cr
+  inx
+  jsr wipe
+  ldy line
+  lda cr
+  jmp oldd
+
+wipe:                           ; columns X .. or-1 of this line
+  ldy line
+- lda c8lo,x
+  clc
+  adc rowlo,y
+  sta cptr
+  lda c8hi,x
+  adc rowhi,y
+  ora buf
+  sta cptr+1
+  sty tmp
+  ldy #0
+  tya
+  sta (cptr),y
+  iny
+  sta (cptr),y
+  ldy tmp
+  inx
+  cpx orr
+  bcc -
+  rts
+
+; --------------------------------------------------------------- lightning
+dobolt:                         ; draw or remove the bolt in both bitmaps
+  lda flash
+  beq +
+  lda bolton
+  bne ++                        ; already there
+  lda boltsel
+  sta bolton
+  jmp xorbolt
++ lda bolton
+  beq ++
+  jsr xorbolt
+  lda #0
+  sta bolton
+++ rts
+!macro xbolt .lo, .hi, .v, .n {
+  ldx #.n-1
+- lda .lo,x
+  sta cptr
+  sta d0
+  lda .hi,x
+  ora #$60
+  sta cptr+1
+  ora #$80
+  sta d0+1
+  lda (cptr),y
+  eor .v,x
+  sta (cptr),y
+  lda (d0),y
+  eor .v,x
+  sta (d0),y
+  dex
+  cpx #$ff
+  bne -
+}
+xorbolt:
+  ldy #0
+  lda bolton
+  lsr
+  bcc +
+  +xbolt boltrlo, boltrhi, boltrv, boltrn
+  rts
++ +xbolt boltllo, boltlhi, boltlv, boltln
+  rts
+
+setsky:                         ; A = brightness level 0-2
+  tay
+  lda cldc1,y
+  sta $d022
+  lda cldc2,y
+  sta $d023
+  cpy #1
+  beq sk1
+  bcs sk2
+  ldx #NSKY-1
+- lda skyc0,x
+  sta skycol,x
+  dex
+  bpl -
+  rts
+sk1: ldx #NSKY-1
+- lda skyc1,x
+  sta skycol,x
+  dex
+  bpl -
+  rts
+sk2: ldx #NSKY-1
+- lda skyc2,x
+  sta skycol,x
+  dex
+  bpl -
+  rts
+
+; =============================================================== interrupts
+nmi: rti
+
+irq_deb:                        ; line 281: logo done, sprites back to debris
+  sta ia
+  stx ix
+  lda #1
+  sta $d019
+!for .i, 0, 15 {
+  lda shpos+.i
+  sta $d000+.i
+}
+!for .i, 0, 7 {
+  lda spcol+.i
+  sta $d027+.i
+}
+  lda msb
+  sta $d010
+  lda pri
+  sta $d01b
+  lda #$04
+  sta $d018
+  lda #73                       ; lines 74 and 234 are all black
+  sta $d012
+  lda #$1b
+  sta $d011
+  lda #<irq_top
+  sta $fffe
+  lda #>irq_top
+  sta $ffff
+  jmp irqx
+
+irq_top:                        ; clouds -> bitmap
+  sta ia
+  stx ix
+  lda #1
+  sta $d019
+  lda #74
+- cmp $d012
+  bne -
+  lda #$7b                      ; illegal mode: a clean black line
+  sta $d011
+  lda shown
+  sta $dd00
+  lda #$08
+  sta $d018
+  lda #$10                      ; 38 columns, like the scrolling parts
+  sta $d016
+  lda #SPLIT                    ; back on in the right border: the next line is a
+- cmp $dc04                     ; badline, which could hold the write up
+  bcc -
+  lda #$3b
+  sta $d011
+  ldx #0
+  stx skyi
+  lda skyline
+  sta $d012
+  lda #<irq_sky
+  sta $fffe
+  lda #>irq_sky
+  sta $ffff
+  jmp irqx
+
+irq_sky:                        ; colour change in the border after this line
+  sta ia
+  stx ix
+  ldx skyi
+skyagain:
+  lda skycol,x
+  tax
+  lda #SPLIT                    ; CIA timer = position within the raster line
+- cmp $dc04
+  bcc -
+  stx $d021
+  inc skyi
+  ldx skyi
+  lda #1                        ; acknowledge before arming the next line
+  sta $d019
+  lda skyline,x
+  sta $d012
+  cpx #NSKY
+  bcs +
+  lda $d012                     ; running late? do the next one right away
+  cmp skyline,x
+  bcc irqx
+  beq irqx
+  bcs skyagain
++ lda #<irq_scr
+  sta $fffe
+  lda #>irq_scr
+  sta $ffff
+irqx:
+  lda ia
+  ldx ix
+  rti
+
+irq_scr:                        ; bitmap -> scroller
+  sta ia
+  stx ix
+  lda #1
+  sta $d019
+  lda #234
+- cmp $d012
+  bne -
+  lda #$7b
+  sta $d011
+  lda #2
+  sta $dd00
+  lda #$04
+  sta $d018
+  lda sfine
+  sta $d016
+  lda #SPLIT                    ; back on in the right border: the next line is a
+- cmp $dc04                     ; badline, which could hold the write up
+  bcc -
+  lda #$1b
+  sta $d011
+  lda #249
+  sta $d012
+  lda #<irq_vbl
+  sta $fffe
+  lda #>irq_vbl
+  sta $ffff
+  jmp irqx
+
+; Line 249: switching to 24 rows after line 247 and back after line 251 makes
+; the VIC miss both places where it would close the border, so the logo shows.
+irq_vbl:
+  pha
+  txa
+  pha
+  tya
+  pha
+  lda #$13
+  sta $d011
+  lda #0
+  sta $d01b
+  lda #$80                      ; the eighth sprite is past x = 255
+  sta $d010
+!for .i, 0, 7 {
+  lda #<(88+.i*24)
+  sta $d000+.i*2
+}
+  lda #1                        ; = line 257
+!for .i, 0, 7 {
+  sta $d001+.i*2
+}
+  lda t
+  lsr
+  and #63
+  tax
+!for .i, 0, 7 {
+  lda shine+7-.i,x
+  sta $d027+.i
+}
+- lda $d012                     ; let the last text line end
+  cmp #252
+  bcc -
+  lda #$54                      ; screen $5400: only its sprite pointers matter
+  sta $d018
+  lda #25                       ; next interrupt at line 281
+  sta $d012
+  lda #$9b
+  sta $d011
+  lda #$ff
+  sta $d015
+  lda ready
+  beq +
+  lda shown
+  eor #2
+  sta shown
+  lda #0
+  sta ready
++ lda #<irq_deb
+  sta $fffe
+  lda #>irq_deb
+  sta $ffff
+  lda #1
+  sta $d019
+  inc t
+  jsr sprites
+  jsr storm
+  jsr music
+  jsr clouds
+  lda cfine
+  lsr
+  lsr
+  ora #$10                      ; after the column shift, or it jumps; multicolour, 38 columns
+  sta $d016
+  jsr scroller
+  pla
+  tay
+  pla
+  tax
+  pla
+  rti
+
+; --------------------------------------------------------------- orbiting debris
+sprites:
+  lda half                      ; four of the eight each frame
+  eor #1
+  sta half
+  tax
+splp:
+  lda ang,x
+  clc
+  adc angv,x
+  sta ang,x
+  tay
+  bmi +                         ; first half turn is in front
+  lda pri
+  and bitoff,x
+  jmp ++
++ lda pri
+  ora biton,x
+++ sta pri
+  lda orby,y
+  sta itmp
+  lda spr,x                     ; which orbit
+  beq o0
+  lsr
+  bcs o1
+  lda orb2,y
+  jmp o9
+o0: lda orb0,y
+  jmp o9
+o1: lda orb1,y
+o9: sta sh2
+  txa                           ; height, bobbing
+  asl
+  asl
+  asl
+  asl
+  asl
+  adc t
+  tay
+  lda bob,y
+  clc
+  adc spy,x
+  tay
+  asl
+  clc
+  adc itmp
+  clc
+  adc #FIRST-10
+  sta spyv
+  lda cxtab,y
+  asl
+  sta itmp
+  lda #0
+  rol
+  sta sphi
+  ldy #0                        ; add the signed orbit offset
+  lda sh2
+  bpl +
+  dey
++ clc
+  adc itmp
+  sta itmp
+  tya
+  adc sphi
+  beq +
+  lda msb
+  ora biton,x
+  bne ++
++ lda msb
+  and bitoff,x
+++ sta msb
+  txa
+  asl
+  tay
+  lda itmp
+  sta shpos,y
+  lda spyv
+  sta shpos+1,y
+  lda t                         ; tumble
+  lsr
+  lsr
+  eor speor,x
+  clc
+  adc angv,x
+  and spmsk,x
+  ora spimg,x
+  sta $43f8,x
+  clc
+  adc #$30
+  sta $c3f8,x
+  inx
+  inx
+  cpx #8
+  bcs +
+  jmp splp
++
+  rts
+biton: !byte 1,2,4,8,16,32,64,128
+bitoff: !byte $fe,$fd,$fb,$f7,$ef,$df,$bf,$7f
+sh2: !byte 0
+spyv: !byte 0
+sphi: !byte 0
+ang:  !byte 0,40,90,130,170,210,20,235
+angv: !byte 5,4,6,4,9,7,11,8
+spr:  !byte 1,2,1,2,0,1,0,2
+spy:  !byte 20,33,46,10,30,52,42,50
+speor: !byte 0,7,0,7,0,7,0,7
+spcol: !byte 1,2,14,5,8,7,9,12
+spimg: !byte $10,$18,$20,$28,$30,$34,$30,$34
+spmsk: !byte 7,7,7,7,3,3,3,3
+shpos: !fill 16,0
+
+; --------------------------------------------------------------- lightning timing
+storm:
+  lda flash
+  bne flashing
+  dec nextfl
+  bne +
+  lda #17
+  sta flash
+  inc boltsel
+  lda boltsel
+  and #1
+  ora #2                        ; never zero; bit 0 picks the side
+  sta boltsel
+  lda #70
+  sta thun
+  lda lfsr                      ; next strike after 100-227 frames
+  asl
+  bcc ++
+  eor #$1d
+++ sta lfsr
+  and #127
+  adc #100
+  sta nextfl
++ rts
+flashing:
+  dec flash
+  ldx flash
+  lda flcurve,x
+  jmp setsky
+flcurve: !byte 0,0,1,0,1,1,2,1,0,0,1,1,2,2,2,1,1
+cldc1: !byte 11,12,15
+cldc2: !byte 12,15,1
+
+; --------------------------------------------------------------- moving clouds
+clouds:
+  lda cfine                     ; quarter pixels: 32 steps to a character, 3 a frame
+  sec
+  sbc #3
+  bcs +
+  and #31
+  sta cfine
+  ldy $4000
+  ldx #0
+- lda $4001,x
+  sta $4000,x
+  lda $4029,x
+  sta $4028,x
+  lda $4051,x
+  sta $4050,x
+  inx
+  cpx #39
+  bne -
+  sty $4027
+  tya
+  clc
+  adc #40
+  sta $404f
+  adc #40
+  sta $4077
+  rts
++ sta cfine
+  rts
+
+; --------------------------------------------------------------- scroller
+SR = $4000+23*40
+scroller:
+  lda sfine
+  sec
+  sbc #2
+  bcs +
+  and #7
+  sta sfine
+  ldx #0
+- lda SR+1,x
+  sta SR,x
+  lda SR+41,x
+  sta SR+40,x
+  inx
+  cpx #39
+  bne -
+  ldy #0
+  lda (sptr),y
+  cmp #$ff
+  bne ++
+  lda #<text
+  sta sptr
+  lda #>text
+  sta sptr+1
+  lda (sptr),y
+++ and #63
+  ora #128
+  sta SR+39
+  ora #64
+  sta SR+79
+  inc sptr
+  bne ++
+  inc sptr+1
+++ rts
++ sta sfine
+  rts
+
+; =============================================================== music
+minit:
+  ldx #24
+  lda #0
+- sta $d400,x
+  dex
+  bpl -
+  lda #$08
+  sta $d405
+  lda #$86
+  sta $d406
+  lda #$08
+  sta $d403
+  lda #$19
+  sta $d40c
+  lda #$88
+  sta $d40d
+  lda #$22
+  sta $d413
+  lda #$7a
+  sta $d414
+  lda #$81
+  sta $d412
+  lda #$a4                      ; voice 3 through the filter
+  sta $d417
+  lda #$2f                      ; band pass
+  sta $d418
+  lda #1
+  sta mfr
+  lda #$ff
+  sta mstep
+  rts
+
+music:
+  dec mfr
+  bne mhold
+  lda #6
+  sta mfr
+  inc mstep
+  ldx mstep
+  lda mdrum,x
+  sta mdr
+  lda mbass,x
+  sta note1
+  lda #$40
+  sta $d404
+  lda mlead,x
+  beq mhold
+  sta mnote
+  lda #0
+  sta vibt
+  lda #$40
+  sta $d40b
+mhold:
+  ; voice 1: drums fall through to the bass
+  lda #6
+  sec
+  sbc mfr
+  tax                           ; frame within the step, 0-5
+  lda mdr
+  beq vbass
+  cmp #2
+  beq vsnare
+  cpx #3
+  bcs vbass
+  lda kickf,x
+  sta $d401
+  lda kickw,x
+  sta $d404
+  jmp v2
+vsnare:
+  cpx #4
+  bcs vbass
+  lda snarf,x
+  sta $d401
+  lda snarw,x
+  sta $d404
+  jmp v2
+vbass:
+  ldy note1
+  lda frlo,y
+  sta $d400
+  lda frhi,y
+  sta $d401
+  lda #$41
+  cpx #5
+  bne +
+  lda #$40
++ sta $d404
+v2:                             ; lead: pulse width sweep and late vibrato
+  inc pw
+  lda pw
+  asl
+  bcc +
+  eor #$ff
++ sta tmpm
+  and #$f0
+  sta $d409
+  lda tmpm
+  lsr
+  lsr
+  lsr
+  lsr
+  lsr
+  clc
+  adc #4
+  sta $d40a
+  ldy mnote
+  lda frlo,y
+  sta tmpm
+  lda frhi,y
+  sta tmpm+1
+  inc vibt
+  lda vibt
+  cmp #20
+  bcc +
+  cmp #250
+  bcc ++
+  lda #20                       ; hold
+  sta vibt
+++ and #4
+  beq +
+  lda tmpm
+  clc
+  adc #$50
+  sta tmpm
+  bcc +
+  inc tmpm+1
++ lda tmpm
+  sta $d407
+  lda tmpm+1
+  sta $d408
+  lda #$41
+  sta $d40b
+  ; voice 3: howling wind, or thunder after a strike
+  lda thun
+  beq mwind
+  cmp #70
+  bne +
+  lda #$f9
+  sta $d414
+  lda #$80
+  sta $d412
+  lda #$1f                      ; low pass
+  sta $d418
+  lda #$60
+  sta $d416
+  dec thun
+  rts
++ lda #$81
+  sta $d412
+  lda thun
+  lsr
+  lsr
+  clc
+  adc #2
+  sta $d40f
+  dec thun
+  bne +
+  lda #$7a
+  sta $d414
+  lda #$2f
+  sta $d418
++ rts
+mwind:
+  ldy t
+  lda wind,y
+  sta $d416
+  lsr
+  clc
+  adc #$20
+  sta $d40f
+  rts
+tmpm: !byte 0,0
+kickf: !byte $30,$0c,$06
+kickw: !byte $81,$41,$41
+snarf: !byte $38,$14,$30,$28
+snarw: !byte $81,$41,$81,$80
+
+!source "build/tables.a"
+!ct scr
+text:
+  !text "                                        "
+  !text "tornado warning!   take cover ...    a whole twister spinning on a one megahertz "
+  !text "commodore 64      every slice of the funnel is a lit, rotating cylinder, "
+  !text "drawn by the cpu and hung on a swinging rope      no sprites in the funnel, "
+  !text "those are for the cow, the house and the car      hold on to your 1541 ...      "
+  !text "greetings to every storm chaser still typing load ",34,"*",34,",8,1"
+  !text "                    "
+  !byte $ff
+!ct raw
+skycol: !fill 40,0
+oldl: !fill LINES*2,0
+oldr: !fill LINES*2,0
+cxtab: !fill LINES,0
+codeend:
+!if codeend > $3080 { !error "code and tables overlap the slices" }
+
+* = $3080
+  !bin "build/slices0.bin"
+* = $4000
+  !bin "build/screen.bin"
+* = $4400
+  !bin "build/sprites.bin"
+* = $5000
+  !bin "build/charset.bin"
+* = $5800
+  !bin "build/slices1.bin"
+* = $6000
+  !bin "build/bitmap.bin"
+* = $8000
+  !bin "build/slices2.bin"
+* = $c000                       ; overwritten by the second buffer after use
+colsrc:
+  !bin "build/colour.bin"
+* = FAR
+  !bin "build/far.bin"
+* = HOLES
+  !bin "build/holes.bin"
+!if * > $ce80 { !error "hole list too long" }
+* = $ce80
+; --------------------------------------------------------------- far clouds
+; Redraws one see-through character of the near layer with the far layer
+; behind it. In near-layer space the far one drifts back a pixel pair every
+; 12 frames, which makes it move at about half speed on screen.
+farcloud:
+  ldx hidx
+  bne fcgo
+  lda t                         ; pass finished: next one due yet?
+  sec
+  sbc ptime
+  cmp #12
+  bcs +
+  rts
++
+fcpass:
+  lda ptime
+  adc #11                       ; carry set: +12
+  sta ptime
+  ldy foff
+  bne +
+  ldy #160
++ dey
+  sty foff
+  tya
+  lsr
+  lsr
+  sta fcol
+  ldx HOLES
+fcgo:
+  dex
+  stx hidx
+  lda HOLES+1,x                 ; character 40-119, bit 7: all gap
+  and #$7f
+  sta tmp
+  ldy #0
+  sty d0+1
+  asl
+  rol d0+1
+  asl
+  rol d0+1
+  asl
+  rol d0+1
+  sta src
+  sta d0
+  lda d0+1
+  ora #>NEAR
+  sta src+1
+  lda d0+1
+  ora #$50
+  sta d0+1
+  lda tmp
+  sec
+  sbc #40
+  cmp #40
+  bcc +
+  sbc #40
+  ldy #1
++ clc                           ; Y = row, A = near column
+  adc fcol
+  cmp #40
+  bcc +
+  sbc #40
++ sty tmp
+  tay
+  lda c8lo,y
+  sta d1
+  lda c8hi,y
+  sta d1+1
+  lda foff
+  and #3
+  asl
+  ora tmp                       ; shift*2+row, 320 bytes each
+  tay
+  lda d1
+  clc
+  adc farlo,y
+  sta d1
+  lda d1+1
+  adc farhi,y
+  sta d1+1
+  ldy #7
+  lda HOLES+1,x
+  bmi fcempty
+!for .i, 0, 7 {
+  lda (src),y
+  tax
+  lda (d1),y
+  and MASK,x
+  ora (src),y
+  sta (d0),y
+  dey
+}
+  rts
+fcempty:                        ; nothing in front: plain copy
+!for .i, 0, 7 {
+  lda (d1),y
+  sta (d0),y
+  dey
+}
+  rts
+farlo:
+!for .i, 0, 7 { !byte <(FAR+.i*320) }
+farhi:
+!for .i, 0, 7 { !byte >(FAR+.i*320) }
+
+!if * > $d000 { !error "far cloud code too long" }
